@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -78,7 +79,18 @@ def _schedule_overrides(schedule: pd.DataFrame) -> tuple[tuple[ScheduleOverride,
     applied: dict[str, float] = {}
     for row in schedule.itertuples(index=False):
         route = str(row.route).strip().upper()
-        revised = float(row.revised_runtime_min)
+        try:
+            revised = float(str(row.revised_runtime_min).strip())
+        except ValueError as exc:
+            raise ValueError(
+                f"{SCHEDULE_FILE}: route {route!r} has non-numeric revised_runtime_min "
+                f"{row.revised_runtime_min!r}."
+            ) from exc
+        if not math.isfinite(revised):
+            raise ValueError(
+                f"{SCHEDULE_FILE}: route {route!r} has non-finite revised_runtime_min "
+                f"{row.revised_runtime_min!r}."
+            )
         note = str(row.note).strip()
         effective_date = str(row.effective_date).strip()
         no_change = "no change" in note.lower()
@@ -148,8 +160,8 @@ def _detect_clock_faults(clean: pd.DataFrame) -> tuple[tuple[TelemetryAnomaly, .
                         f"All {len(day_frame)} {route} trips on {day.isoformat()} are shifted by "
                         f"{shift:+.1f} min (day median {day_median:+.1f} min vs other days "
                         f"{other_median:+.1f} min; range {lateness.min():+.0f} to "
-                        f"{lateness.max():+.0f} min). No other route-day matches this pattern; "
-                        "treated as a DEVICE_CLOCK_FAULT telemetry anomaly and excluded."
+                        f"{lateness.max():+.0f} min); treated as a DEVICE_CLOCK_FAULT telemetry "
+                        "anomaly and excluded."
                     ),
                 )
             )
@@ -180,6 +192,8 @@ def _build_metrics(
         n = int(len(group))
         trips_gt_5 = int((lateness > LATE_THRESHOLD_MIN).sum())
         trips_gt_10 = int((lateness > SEVERE_LATE_THRESHOLD_MIN).sum())
+        share_gt_5 = trips_gt_5 / n * 100.0
+        share_gt_10 = trips_gt_10 / n * 100.0
         worst_rows = group.sort_values(
             by=["lateness_min", "trip_id"], ascending=[False, True], kind="mergesort"
         )
@@ -207,8 +221,8 @@ def _build_metrics(
                 "mean_lateness_min": round(float(lateness.mean()), 1),
                 "median_lateness_min": round(float(lateness.median()), 1),
                 "p90_lateness_min": round(float(lateness.quantile(0.90)), 1),
-                "share_gt_5_pct": round(trips_gt_5 / n * 100.0, 1),
-                "share_gt_10_pct": round(trips_gt_10 / n * 100.0, 1),
+                "share_gt_5_pct": round(share_gt_5, 1),
+                "share_gt_10_pct": round(share_gt_10, 1),
                 "trips_gt_5": trips_gt_5,
                 "trips_gt_10": trips_gt_10,
                 "net_lateness_min": round(float(lateness.sum()), 1),
@@ -220,7 +234,8 @@ def _build_metrics(
                 "worst_trip_lateness_min": round(float(worst["lateness_min"]), 1),
                 "baseline_runtime_source": baseline_source,
                 "_sort_median": float(lateness.median()),
-                "_sort_share5": trips_gt_5 / n * 100.0,
+                "_sort_share5": share_gt_5,
+                "_sort_share10": share_gt_10,
             }
         )
 
@@ -236,7 +251,7 @@ def _build_metrics(
         route_anomalies = anomaly_by_route.get(route_code, [])
         if route_code in worst_routes:
             verdict = "worst_three_chronic"
-        elif float(item["share_gt_10_pct"]) >= WATCHLIST_SEVERE_SHARE_PCT:
+        elif float(item["_sort_share10"]) >= WATCHLIST_SEVERE_SHARE_PCT:
             verdict = "tail_volatility_watchlist"
         else:
             verdict = "on_time"
@@ -318,15 +333,35 @@ def build_snapshot(data_dir: Path | str = DEFAULT_DATA_DIR) -> DatasetSnapshot:
     offsets = valid["tz_offset"].astype(str).str.strip()
     arrivals_ist: list[pd.Timestamp] = []
     normalized_flags: list[bool] = []
-    for wall, offset in zip(arrivals_valid, offsets, strict=True):
-        ist_value = _to_ist_naive(pd.Timestamp(wall), str(offset))
+    for trip_id, wall, offset in zip(
+        valid["trip_id"], arrivals_valid, offsets, strict=True
+    ):
+        try:
+            ist_value = _to_ist_naive(pd.Timestamp(wall), str(offset))
+        except (ValueError, OverflowError) as exc:
+            raise ValueError(
+                f"{TRIPS_FILE}: trip {trip_id} has invalid tz_offset {offset!r}: {exc}"
+            ) from exc
         arrivals_ist.append(ist_value)
         normalized_flags.append(str(offset) != "+05:30")
+
+    scheduled_runtime = pd.to_numeric(valid["scheduled_runtime_min"], errors="coerce")
+    bad_runtime_mask = scheduled_runtime.isna() | ~scheduled_runtime.map(
+        lambda value: math.isfinite(value)
+    )
+    if bad_runtime_mask.any():
+        bad_runtime_ids = ", ".join(
+            str(x) for x in valid.loc[bad_runtime_mask, "trip_id"].head(5)
+        )
+        raise ValueError(
+            f"{TRIPS_FILE}: {int(bad_runtime_mask.sum())} row(s) have non-numeric or non-finite "
+            f"scheduled_runtime_min (e.g. {bad_runtime_ids})."
+        )
 
     valid["scheduled_departure"] = pd.to_datetime(valid["scheduled_departure"])
     valid["actual_arrival_ist"] = pd.to_datetime(arrivals_ist)
     valid["normalized_from_utc"] = normalized_flags
-    valid["scheduled_runtime_min"] = valid["scheduled_runtime_min"].astype(float)
+    valid["scheduled_runtime_min"] = scheduled_runtime.astype(float)
     runtime_min = (
         valid["actual_arrival_ist"] - valid["scheduled_departure"]
     ).dt.total_seconds() / 60.0
@@ -402,14 +437,23 @@ def build_snapshot(data_dir: Path | str = DEFAULT_DATA_DIR) -> DatasetSnapshot:
     )
 
 
-def route_metrics_definition() -> str:
+def route_metrics_definition(
+    schedule_overrides: tuple[ScheduleOverride, ...] = (),
+) -> str:
     """Human-readable definition of the deterministic lateness metric."""
+    applied = ", ".join(
+        f"{item.route} = {item.revised_runtime_min:g} min"
+        for item in schedule_overrides
+        if item.applied
+    ) or "none"
     return (
         "Lateness = (actual_arrival converted to Asia/Kolkata from tz_offset - "
         "scheduled_departure) - baseline_runtime_min. baseline_runtime_min is the "
-        "export scheduled_runtime_min, except routes with an applied schedule_v2.csv "
-        "REC-114 revision (R-14 = 53 min) and excluding route-days flagged as "
+        "export scheduled_runtime_min unless an applied schedule_v2.csv REC-114 revision "
+        f"overrides it ({applied}); rows whose note says 'no change' retain the export runtime. "
+        f"Route-days with at least {CLOCK_FAULT_MIN_TRIPS} trips whose median lateness shifts by "
+        f"at least {CLOCK_FAULT_MIN_SHIFT_MIN:g} min from the route's other days are excluded as "
         "DEVICE_CLOCK_FAULT. Bad timestamps and negative runtimes are dropped. "
         "Ranking: median lateness descending, tie-break share of trips >5 min late descending. "
-        "Watchlist: not worst-3 but >=10% of trips >10 min late."
+        f"Watchlist: not worst-3 but >={WATCHLIST_SEVERE_SHARE_PCT:g}% of trips >10 min late."
     )

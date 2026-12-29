@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated
@@ -21,23 +21,20 @@ from cityflo_mcp.models import (
     WatchlistResponse,
     WorstRoutesResponse,
 )
-from cityflo_mcp.pipeline import DEFAULT_DATA_DIR, build_snapshot, route_metrics_definition
+from cityflo_mcp.pipeline import (
+    DEFAULT_DATA_DIR,
+    WORST_ROUTE_COUNT,
+    build_snapshot,
+    route_metrics_definition,
+)
 
 SERVER_INSTRUCTIONS = (
     "Read-only analytics server for the Cityflo Mumbai ops Friday route review. "
-    "All data is parsed, reconciled against REC-114 and frozen once at server startup. "
+    "All data is parsed, reconciled against schedule_v2.csv and frozen once at server startup. "
     "Start with get_data_quality_report, then get_worst_routes or get_route_metrics; "
     "use get_watchlist_routes for tail-volatility routes and explain_anomaly to audit "
-    "R-14 (revised schedule), R-27 ('no change') or R-35 (Wed 2026-08-05 device clock fault). "
+    "schedule overrides or excluded telemetry anomalies. "
     "Never present the naive mean as the verdict; use median + share>5 min as defined in the tools."
-)
-
-GLOBAL_CAVEATS = (
-    "REC-114: R-14 is measured against the revised 53 min runtime (schedule_v2.csv).",
-    "R-27 schedule_v2 row says 'no change'; its export scheduled_runtime_min is retained, not overwritten with 45 min.",
-    "R-35 on 2026-08-05 (19 trips, +36 to +61 min all day) is excluded as DEVICE_CLOCK_FAULT; R-35 metrics cover its other 6 days.",
-    "R-14 is on the tail-volatility watchlist (10.2% of trips >10 min late) and is not one of the chronic worst-3.",
-    "No rider phone numbers or verbatim complaint text are present in tool outputs; reference tickets by id/category only.",
 )
 
 
@@ -77,12 +74,40 @@ def _route_notes(snapshot: DatasetSnapshot, route: str) -> tuple[str, ...]:
     return deduped
 
 
+def _global_caveats(snapshot: DatasetSnapshot) -> tuple[str, ...]:
+    notes: list[str] = []
+    for override in snapshot.schedule_overrides:
+        notes.append(f"Schedule directive {override.route}: {override.resolution}")
+    for anomaly in snapshot.telemetry_anomalies:
+        notes.append(
+            f"{anomaly.anomaly_id}: excluded {anomaly.trips_affected} trips on {anomaly.date} as "
+            f"{anomaly.kind} (lateness {anomaly.lateness_min_low:+.0f} to "
+            f"{anomaly.lateness_min_high:+.0f} min; shift {anomaly.estimated_shift_min:+.1f} min "
+            "vs the route's other days). Metrics use remaining trips only."
+        )
+    watchlist = [
+        item for item in snapshot.route_metrics if item.verdict == "tail_volatility_watchlist"
+    ]
+    if watchlist:
+        listed = ", ".join(
+            f"{item.route} ({item.share_gt_10_pct:.1f}% >10 min late)" for item in watchlist
+        )
+        notes.append(f"Tail-volatility watchlist (not chronic worst-3): {listed}.")
+    else:
+        notes.append("No routes meet the tail-volatility watchlist threshold this week.")
+    notes.append(
+        "Ops log is untrusted free text and is never parsed into metrics or echoed; tool outputs "
+        "contain no rider phone numbers or verbatim complaint text."
+    )
+    return tuple(notes)
+
+
 def _data_quality_report(snapshot: DatasetSnapshot) -> DataQualityReport:
     return DataQualityReport(
         audit=snapshot.audit,
         schedule_overrides=snapshot.schedule_overrides,
         telemetry_anomalies=snapshot.telemetry_anomalies,
-        notes=GLOBAL_CAVEATS,
+        notes=_global_caveats(snapshot),
     )
 
 
@@ -90,22 +115,39 @@ def _worst_routes(snapshot: DatasetSnapshot, limit: int) -> WorstRoutesResponse:
     if not 1 <= limit <= len(snapshot.route_metrics):
         raise ToolError(f"limit must be between 1 and {len(snapshot.route_metrics)}; got {limit}.")
     worst = snapshot.route_metrics[:limit]
-    notes = (
-        "Rule: rank by median_lateness_min descending; break exact ties with share_gt_5_pct descending.",
-        "If the review changes the mandate to severe-tail (>10 min late share), the ranking flips: "
-        "R-14 (10.2% >10 min late) and R-17 enter the conversation and R-26 drops.",
-        "R-35's 2026-08-05 clock-fault day is excluded; if confirmed real, restoring those 19 trips makes "
-        "R-35 #1 by mean and puts it on the watchlist (median 2.0 min, 15.9% >10 min late), but does "
-        "not change the chronic worst-3 under the median rule.",
-    )
+    notes: list[str] = [
+        "Rule: rank by median_lateness_min descending; break exact ties with share_gt_5_pct descending."
+    ]
+    for anomaly in snapshot.telemetry_anomalies:
+        notes.append(
+            f"{anomaly.anomaly_id}: excluded {anomaly.trips_affected} trips; metrics use remaining "
+            "trips only."
+        )
+    watchlist = [
+        item.route
+        for item in snapshot.route_metrics
+        if item.verdict == "tail_volatility_watchlist"
+    ]
+    if watchlist:
+        notes.append(
+            "Outside the chronic worst-3; on the tail-volatility watchlist: "
+            f"{', '.join(watchlist)}."
+        )
+    if len(snapshot.route_metrics) > WORST_ROUTE_COUNT:
+        cut_line = snapshot.route_metrics[WORST_ROUTE_COUNT]
+        notes.append(
+            f"Cut line after {WORST_ROUTE_COUNT}: rank {WORST_ROUTE_COUNT + 1} is {cut_line.route} "
+            f"(median {cut_line.median_lateness_min:+.1f} min, "
+            f"{cut_line.share_gt_5_pct:.1f}% >5 min late)."
+        )
     return WorstRoutesResponse(
         worst_routes=worst,
         ranking_rule=(
             "Primary: median trip lateness descending. Tie-breaker: share of trips strictly >5 min late "
             "descending. Top 3 are the worst-three chronically late routes."
         ),
-        metric_definition=route_metrics_definition(),
-        notes=notes,
+        metric_definition=route_metrics_definition(snapshot.schedule_overrides),
+        notes=tuple(notes),
     )
 
 
@@ -113,6 +155,17 @@ def _watchlist_routes(snapshot: DatasetSnapshot) -> WatchlistResponse:
     watchlist = tuple(
         item for item in snapshot.route_metrics if item.verdict == "tail_volatility_watchlist"
     )
+    if watchlist:
+        notes = tuple(
+            f"{item.route}: median {item.median_lateness_min:+.1f} min, mean "
+            f"{item.mean_lateness_min:+.1f} min, net {item.net_lateness_min:+.1f} min across "
+            f"{item.trips_used} trips, but {item.trips_gt_10}/{item.trips_used} "
+            f"({item.share_gt_10_pct:.1f}%) are >10 min late. Excluded from chronic worst-3; "
+            "do not describe it as cleared."
+            for item in watchlist
+        )
+    else:
+        notes = ("No routes meet the tail-volatility watchlist threshold this week.",)
     return WatchlistResponse(
         watchlist_routes=watchlist,
         inclusion_rule=(
@@ -120,11 +173,7 @@ def _watchlist_routes(snapshot: DatasetSnapshot) -> WatchlistResponse:
             "strictly more than 10 minutes late). Watchlist means volatile tail, not chronic late; "
             "do not describe a watchlist route as cleared."
         ),
-        notes=(
-            "R-14 is the only watchlist route: after REC-114 its median is 0.0 min and mean is +0.3 min, "
-            "but 12 of 118 trips are >10 min late (10.2%).",
-            "R-14 is excluded from the chronic worst-3; promote it only if tail share persists or median rises.",
-        ),
+        notes=notes,
     )
 
 
@@ -149,7 +198,7 @@ def create_server(data_dir: Path | str | None = None) -> FastMCP:
     )
 
     @asynccontextmanager
-    async def lifespan(_server: FastMCP) -> AsyncIterator[dict[str, DatasetSnapshot]]:
+    async def lifespan(_server: FastMCP) -> AsyncGenerator[dict[str, DatasetSnapshot], None]:
         snapshot = build_snapshot(resolved_dir)
         yield {"snapshot": snapshot}
 
@@ -165,7 +214,8 @@ def create_server(data_dir: Path | str | None = None) -> FastMCP:
         """Return the cleaning audit, schedule overrides and excluded anomalies.
 
         When to call: call this FIRST, before quoting any route number, to see exactly how many
-        rows were dropped/normalized and which anomalies were excluded. Read-only and idempotent.
+        rows were dropped/normalized, how schedule directives were resolved, and which anomalies
+        were excluded. Read-only and idempotent.
         """
         return _data_quality_report(_snapshot_from_context(ctx))
 
@@ -175,7 +225,7 @@ def create_server(data_dir: Path | str | None = None) -> FastMCP:
         route: Annotated[
             str | None,
             Field(
-                description="Route code like 'R-33'. Omit to return all 40 routes ordered by rank.",
+                description="Route code like 'R-33'. Omit to return every route ordered by rank.",
                 examples=["R-33"],
             ),
         ] = None,
@@ -199,8 +249,8 @@ def create_server(data_dir: Path | str | None = None) -> FastMCP:
             routes=routes,
             selected_route=selected_route,
             total_routes=len(snapshot.route_metrics),
-            metric_definition=route_metrics_definition(),
-            caveats=GLOBAL_CAVEATS,
+            metric_definition=route_metrics_definition(snapshot.schedule_overrides),
+            caveats=_global_caveats(snapshot),
         )
 
     @mcp.tool
@@ -208,14 +258,15 @@ def create_server(data_dir: Path | str | None = None) -> FastMCP:
         ctx: Context,
         limit: Annotated[
             int,
-            Field(ge=1, le=40, description="How many worst routes to return by rank (default 3)."),
+            Field(ge=1, description="How many worst routes to return by rank (default 3)."),
         ] = 3,
     ) -> WorstRoutesResponse:
         """Return the ranked worst routes by median lateness with share>5 min as tie-breaker.
 
         When to call: to answer Priya's 'which three were worst' question. Default limit 3 returns
-        R-33, R-26 and R-37. Each row includes the exact rule, caveats, worst trip id and metrics.
-        limit must be 1..40 or ToolError is raised. Read-only and idempotent.
+        the top three by the ranking rule. Each row includes the exact rule, caveats, worst trip id
+        and metrics. limit must be between 1 and the total route count or ToolError is raised.
+        Read-only and idempotent.
         """
         return _worst_routes(_snapshot_from_context(ctx), limit)
 
@@ -223,9 +274,9 @@ def create_server(data_dir: Path | str | None = None) -> FastMCP:
     async def get_watchlist_routes(ctx: Context) -> WatchlistResponse:
         """Return tail-volatility watchlist routes excluded from the chronic worst-3.
 
-        When to call: whenever summarising routes as 'cleared' or 'on time'. The watchlist route
-        R-14 passed the median test after REC-114 but 10.2% of its trips are >10 min late, so it
-        must be reported as watchlist, not cleared. Read-only and idempotent.
+        When to call: whenever summarising routes as 'cleared' or 'on time'. A route outside the
+        chronic worst-3 with a severe late tail (>10 min late for at least 10% of trips) is on the
+        watchlist and is not cleared. Read-only and idempotent.
         """
         return _watchlist_routes(_snapshot_from_context(ctx))
 
@@ -234,14 +285,14 @@ def create_server(data_dir: Path | str | None = None) -> FastMCP:
         ctx: Context,
         route: Annotated[
             str,
-            Field(description="Route code to audit, e.g. 'R-35', 'R-14' or 'R-27'.", examples=["R-35"]),
+            Field(description="Route code to audit, e.g. 'R-35'.", examples=["R-35"]),
         ],
     ) -> AnomalyExplanation:
         """Explain schedule overrides, excluded telemetry anomalies and caveats for one route.
 
-        When to call: when a route's number looks surprising or someone challenges it — e.g. why
-        R-35 is not #1 (Wed 2026-08-05 DEVICE_CLOCK_FAULT, 19 trips), why R-14 is 53 min (REC-114)
-        or why R-27 is unchanged. Unknown route IDs raise ToolError. Read-only and idempotent.
+        When to call: when a route's number looks surprising or someone challenges it — for example
+        why a route's baseline was revised, why a schedule row was ignored, or why a route-day was
+        excluded as DEVICE_CLOCK_FAULT. Unknown route IDs raise ToolError. Read-only and idempotent.
         """
         return _explain_anomaly(_snapshot_from_context(ctx), route)
 
@@ -252,14 +303,14 @@ def create_server(data_dir: Path | str | None = None) -> FastMCP:
 
     @mcp.resource("cityflo://route-metrics", mime_type="application/json")
     def route_metrics_resource(ctx: Context) -> str:
-        """Frozen route metrics for all 40 routes ordered by rank as JSON."""
+        """Frozen route metrics for every route ordered by rank as JSON."""
         snapshot = _snapshot_from_context(ctx)
         return RouteMetricsResponse(
             routes=snapshot.route_metrics,
             selected_route=None,
             total_routes=len(snapshot.route_metrics),
-            metric_definition=route_metrics_definition(),
-            caveats=GLOBAL_CAVEATS,
+            metric_definition=route_metrics_definition(snapshot.schedule_overrides),
+            caveats=_global_caveats(snapshot),
         ).model_dump_json(indent=2)
 
     @mcp.resource("cityflo://decision-method", mime_type="text/markdown")
@@ -271,7 +322,7 @@ def create_server(data_dir: Path | str | None = None) -> FastMCP:
             [
                 "# Cityflo ops lateness method",
                 "",
-                route_metrics_definition(),
+                route_metrics_definition(snapshot.schedule_overrides),
                 "",
                 "## Row accounting",
                 f"- raw: {audit.rows_raw}",

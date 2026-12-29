@@ -2,13 +2,36 @@
 
 from __future__ import annotations
 
+import csv
+import shutil
 from datetime import datetime
+from pathlib import Path
 
+import pandas as pd
 import pytest
 from pydantic import ValidationError
 
 from cityflo_mcp.models import DatasetSnapshot
-from cityflo_mcp.pipeline import build_snapshot
+from cityflo_mcp.pipeline import _build_metrics, build_snapshot
+
+DATA_DIR = Path(__file__).resolve().parents[1] / "data"
+
+
+def _copy_data(tmp_path: Path) -> Path:
+    destination = tmp_path / "data"
+    shutil.copytree(DATA_DIR, destination)
+    return destination
+
+
+def _edit_csv(path: Path, mutate) -> None:
+    with path.open(newline="", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+        fieldnames = list(rows[0])
+    mutate(rows)
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
 
 
 @pytest.fixture(scope="module")
@@ -150,3 +173,79 @@ def test_snapshot_is_deterministic_and_immutable() -> None:
         first.audit.rows_raw = 0  # type: ignore[misc]
     with pytest.raises(ValidationError):
         first.trips[0].lateness_min = 99.0  # type: ignore[misc]
+
+
+@pytest.mark.parametrize(
+    ("total_trips", "severe_trips", "expected_verdict"),
+    [
+        (200, 20, "tail_volatility_watchlist"),
+        (201, 20, "on_time"),
+        (201, 21, "tail_volatility_watchlist"),
+    ],
+)
+def test_watchlist_boundary_uses_exact_share(
+    total_trips: int, severe_trips: int, expected_verdict: str
+) -> None:
+    rows = [
+        {
+            "route": f"R-TOP{rank}",
+            "trip_id": f"T-TOP-{rank}",
+            "scheduled_departure": datetime(2026, 8, 3, 8, 0),
+            "lateness_min": 10.0,
+        }
+        for rank in range(1, 4)
+    ]
+    rows.extend(
+        {
+            "route": "R-EDGE",
+            "trip_id": f"T-EDGE-{index:03d}",
+            "scheduled_departure": datetime(2026, 8, 3, 9, 0),
+            "lateness_min": 11.0 if index < severe_trips else 0.0,
+        }
+        for index in range(total_trips)
+    )
+    metrics = {item.route: item for item in _build_metrics(pd.DataFrame(rows), (), ())}
+    assert metrics["R-EDGE"].share_gt_10_pct == round(severe_trips / total_trips * 100.0, 1)
+    assert metrics["R-EDGE"].verdict == expected_verdict
+
+
+def test_invalid_tz_offset_fails_with_trip_context(tmp_path: Path) -> None:
+    data_dir = _copy_data(tmp_path)
+
+    def mutate(rows: list[dict[str, str]]) -> None:
+        rows[0]["tz_offset"] = "UTC"
+
+    _edit_csv(data_dir / "trips.csv", mutate)
+    with pytest.raises(ValueError) as excinfo:
+        build_snapshot(data_dir)
+    message = str(excinfo.value)
+    assert "T1-00001" in message
+    assert "tz_offset" in message
+
+
+def test_non_numeric_runtime_fails_with_trip_context(tmp_path: Path) -> None:
+    data_dir = _copy_data(tmp_path)
+
+    def mutate(rows: list[dict[str, str]]) -> None:
+        rows[0]["scheduled_runtime_min"] = "oops"
+
+    _edit_csv(data_dir / "trips.csv", mutate)
+    with pytest.raises(ValueError) as excinfo:
+        build_snapshot(data_dir)
+    message = str(excinfo.value)
+    assert "T1-00001" in message
+    assert "scheduled_runtime_min" in message
+
+
+def test_non_numeric_schedule_runtime_fails_with_route_context(tmp_path: Path) -> None:
+    data_dir = _copy_data(tmp_path)
+
+    def mutate(rows: list[dict[str, str]]) -> None:
+        rows[0]["revised_runtime_min"] = "oops"
+
+    _edit_csv(data_dir / "schedule_v2.csv", mutate)
+    with pytest.raises(ValueError) as excinfo:
+        build_snapshot(data_dir)
+    message = str(excinfo.value)
+    assert "R-14" in message
+    assert "revised_runtime_min" in message

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -190,3 +191,37 @@ async def test_stdio_transport_serves_real_subprocess() -> None:
         assert [item.route for item in payload.worst_routes] == ["R-33", "R-26", "R-37"]
         with pytest.raises(ToolError):
             await stdio_client.call_tool("get_route_metrics", {"route": "R-404"})
+
+
+async def test_notes_follow_data_instead_of_hardcoded_routes(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    shutil.copytree(DATA_DIR, data_dir)
+    (data_dir / "schedule_v2.csv").write_text(
+        "route,revised_runtime_min,effective_date,note\n", encoding="utf-8"
+    )
+
+    async with Client(create_server(data_dir)) as client:
+        report = DataQualityReport.model_validate(
+            (await client.call_tool("get_data_quality_report", {})).structured_content
+        )
+        assert report.schedule_overrides == ()
+        assert all("R-14" not in note for note in report.notes)
+
+        metrics = RouteMetricsResponse.model_validate(
+            (await client.call_tool("get_route_metrics", {})).structured_content
+        )
+        assert "(none)" in metrics.metric_definition
+        assert "R-14" not in metrics.metric_definition
+        assert all("R-14" not in note for note in metrics.caveats)
+
+        worst = WorstRoutesResponse.model_validate(
+            (await client.call_tool("get_worst_routes", {})).structured_content
+        )
+        assert worst.worst_routes[0].route == "R-14"
+        assert all("R-14" not in note for note in worst.notes)
+
+        watchlist = WatchlistResponse.model_validate(
+            (await client.call_tool("get_watchlist_routes", {})).structured_content
+        )
+        assert watchlist.watchlist_routes == ()
+        assert all("R-14" not in note for note in watchlist.notes)
